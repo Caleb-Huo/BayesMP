@@ -154,47 +154,27 @@ public:
 		return 0;
 	}
 
+	// set the label reserved for the next new component in this direction
+	// to the smallest label (1,2,... or -1,-2,...) not used by an existing component.
 	void updateNewMembership(int direction){
-		int lengthAparaList = length;
-		int flag = 1;
-		
+		if(direction != 1 && direction != -1) return;
+		int cand = direction;
+		bool used = true;
+		while(used){
+			used = false;
+			for(int l=0;l<length;l++){
+				if(paraList[l].getMembership() == cand){
+					cand += direction;
+					used = true;
+					break;
+				}
+			}
+		}
 		if(direction == 1){
-			int minMem = 1;
-			while(1){
-				flag = 1;
-				for(int l=0;l<lengthAparaList;l++){
-					int aMem = paraList[l].getMembership();
-					if(aMem == minMem || minMem == newMemPlus){
-						minMem++;
-						flag = 0;
-						break;
-					}			
-				}
-				if(flag){
-					newMemPlus = minMem;
-					return;
-				}			
-			}
-			
-		} else if(direction == -1){
-			int minMem = -1;
-			while(1){
-				flag = 1;
-				for(int l=0;l<lengthAparaList;l++){
-					int aMem = paraList[l].getMembership();
-					if(aMem == minMem || minMem == newMemMinus){
-						minMem--;
-						flag = 0;
-						break;
-					}			
-				}
-				if(flag){
-					newMemMinus = minMem;
-					return;					
-				}			
-			}
-		} 
-
+			newMemPlus = cand;
+		} else {
+			newMemMinus = cand;
+		}
 	}
 	
 	int getParaSumNP(){
@@ -253,7 +233,8 @@ class bayesMP{
 	char * file_Delta;
 	char * file_Gamma;
 
-	double MHsd = 0.1;
+	// step size of the random-walk proposal for gamma; set at the first update.
+	double MHsd = -1;
 	
 	
 	std::vector<int> YHSall;
@@ -433,7 +414,9 @@ public:
 		SetwriteHSall(*writeHSall);
 		iniYHSall();
 		iniBayesMPparaLists(S);
-		thisIter = 0;								
+		thisIter = 0;
+		// seed the C++ generator from R's RNG so that set.seed() controls the whole chain
+		generator.seed((unsigned int)(unif_rand() * 4294967295.0));
 	}
 
 	void iniPara(){
@@ -556,6 +539,14 @@ public:
 		deletePara1(g, s);
 		updateMembership(g ,s);
 		addPara1(g, s);
+		// if a new component was just opened, its label is now in use:
+		// reserve a fresh label for the next new component.
+		int aY = Y[s*G + g];
+		if(aY == bayesMPparaLists[s].getNewMembership(1)){
+			bayesMPparaLists[s].updateNewMembership(1);
+		} else if(aY == bayesMPparaLists[s].getNewMembership(-1)){
+			bayesMPparaLists[s].updateNewMembership(-1);
+		}
 	}
 	
 	void updateHSall(){
@@ -599,7 +590,7 @@ public:
 		if(thisIter==0){
 			Stream_Pi.open(file_Pi);
 		}
-		for(int i=0;i<G*S;i++){
+		for(int i=0;i<G;i++){
 			Stream_Pi << pi[i] << "\t";
 		}
 	    Stream_Pi << endl;
@@ -610,7 +601,7 @@ public:
 		if(thisIter==0){
 			Stream_Delta.open(file_Delta);
 		}
-		for(int i=0;i<G*S;i++){
+		for(int i=0;i<G;i++){
 			Stream_Delta << delta[i] << "\t";
 		}
 	    Stream_Delta << endl;
@@ -698,13 +689,8 @@ public:
 		discrete_distribution<int> distribution(poolYPr.begin(), poolYPr.end());
 		int thisInt = distribution(generator);
 		Y[s*G + g] = poolY[thisInt];
-
-		if(thisInt == aNewMemPlus){
-			bayesMPparaLists[s].updateNewMembership(1);
-		} else if(thisInt == aNewMemMinus){
-			bayesMPparaLists[s].updateNewMembership(-1);			
-		}
-		
+		// the label reserved for the next new component is refreshed in updateOne,
+		// after the (possibly new) component has been added to the list.
 	}
 	
 		
@@ -775,16 +761,31 @@ public:
 	}
 		
 	void updateGamma(){
-		double amu = binrarySearch(pi);
-		double aprop = rnorm(amu,MHsd);
-		//cout<<"loglikelihood(aprop, pi)"<<loglikelihood(aprop, pi)<<". loglikelihood(gamma, pi)"<<loglikelihood(gamma, pi)<<endl;
-	    if(runif(0,1) < exp(loglikelihood(aprop, pi) - loglikelihood(gamma, pi))){
-		  gamma = aprop;
-		  countAcceptGamma++;
-		  MHsd *= 1.01;
-    	} else {
-    	  MHsd /= 1.01;	
-    	}	
+		// Random-walk Metropolis: the proposal is centred at the CURRENT gamma, so it is
+		// symmetric and the acceptance probability is min{1, B(gamma')/B(gamma)}.
+		// (Previously the proposal was centred at the maximiser of B without the
+		// corresponding Hastings correction q(gamma)/q(gamma').)
+		if(MHsd <= 0){
+			// initial step size from the curvature of log B at the current gamma
+			MHsd = 2.4/sqrt(G*(trigamma(gamma) + trigamma(1 - gamma)));
+		}
+		double aprop = rnorm(gamma,MHsd);
+		bool accept = false;
+		if(aprop > 0 && aprop < 1){
+			accept = log(runif(0,1)) < loglikelihood(aprop, pi) - loglikelihood(gamma, pi);
+		}
+		if(accept){
+			gamma = aprop;
+			countAcceptGamma++;
+		}
+		// tune the step size during burn-in only, so that the kernel is fixed afterwards
+		if(thisIter < burnin){
+			if(accept){
+				MHsd *= 1.01;
+			} else {
+				MHsd /= 1.01;
+			}
+		}
 	}
 		
 	void printAcceptRate(){
@@ -840,9 +841,11 @@ extern "C" {
 		int *niter, int *burnin, int *silence, int *logDotsPerLine,
 		char **fileName_Y, char ** fileName_Pi, char ** fileName_Delta, char ** fileName_Gamma, char ** fileName_HSall,
 		int *writeY, int *writePi, int *writeDelta, int *writeGamma, int *writeHSall){
+		GetRNGstate();
 		mcmc(G, S, Z, gamma, randomGamma, empMu, empSD, beta, alpha, mu0, sigma0, sigma, atrunc, pi, delta, Y, niter, burnin, silence, logDotsPerLine, 
 		*fileName_Y, *fileName_Pi, *fileName_Delta, *fileName_Gamma, *fileName_HSall, 
 		writeY, writePi, writeDelta, writeGamma, writeHSall);
+		PutRNGstate();
 	}
 }
 
